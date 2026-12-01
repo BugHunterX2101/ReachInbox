@@ -27,6 +27,8 @@ from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 from urllib.robotparser import RobotFileParser
 from urllib.error import HTTPError, URLError
+from durable_store import (DurableStoreError, InvalidEnvelope, from_environment as durable_client,
+                           strict_json, validate_envelope)
 from bridge_adapters import (APPROVED_FEEDS, agent_read_verified, clean, feed_request_url, eligible_hint as candidate_eligible,
                              model_fields_grounded, norm, posting_url, reviewed_inventory, source_candidates)
 
@@ -87,7 +89,14 @@ def acquire_operation():
 
 
 def canonical_json(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def authorized(headers):
+    expected = os.getenv("CAREEROPS_BRIDGE_TOKEN", "")
+    supplied = headers.get("X-CareerOps-Token", "")
+    return len(expected) >= 32 and hmac.compare_digest(
+        hashlib.sha256(expected.encode("utf-8")).digest(), hashlib.sha256(supplied.encode("utf-8")).digest())
 
 
 def valid_attempt_id(value):
@@ -138,8 +147,8 @@ def attempt_database(readonly=False):
         conn.close()
 
 
-def collection_result(attempt_id, expected_hash=None):
-    """Read-only recovery; an absent or expired record never starts work."""
+def legacy_collection_result(attempt_id, expected_hash=None):
+    """Explicitly ephemeral v1.4 readback; never a durable-store fallback."""
     valid_attempt_id(attempt_id)
     if not DB_PATH.is_file():
         return result_envelope(attempt_id)
@@ -170,64 +179,58 @@ def collection_result(attempt_id, expected_hash=None):
         return result_envelope(attempt_id, request_hash, "FAILED", error_code="RESULT_RECORD_INVALID")
 
 
-def _save_attempt_result(attempt_id, request_hash, result=None, error_code=None):
-    state = "FAILED" if error_code else "COMPLETE"
-    envelope = result_envelope(attempt_id, request_hash, state, timestamp(), result, error_code)
-    raw = bounded_result_json(envelope)
-    with attempt_database() as conn:
-        changed = conn.execute("UPDATE collection_attempts SET state=?,completed_epoch=?,response_json=?,error_code=? WHERE attempt_id=? AND request_sha256=? AND state='STARTED'",
-                               (state, time.time(), raw, error_code, attempt_id, request_hash)).rowcount
-    if changed != 1:
-        raise RuntimeError("RESULT_CHECKPOINT_NOT_WRITTEN")
-    return envelope
+def collection_result(attempt_id, expected_hash=None):
+    """Durable-only readback. A transport/config failure is never local authority."""
+    valid_attempt_id(attempt_id)
+    return durable_client().read(attempt_id, expected_hash)
 
 
 def collect_attempt(attempt_id, max_sources, skip_sources=None, resume_after_sources=None):
-    """Bind one UUID to one request. Known UUIDs never execute a second scan."""
+    """Only a fresh, acknowledged remote claim may execute source work."""
     valid_attempt_id(attempt_id)
     params = collection_parameters(max_sources, skip_sources, resume_after_sources)
     request_hash = hashlib.sha256(canonical_json(params).encode("utf-8")).hexdigest()
-    # A saved/in-flight result is readable even while its original worker runs.
-    with attempt_database() as conn:
-        known = conn.execute("SELECT 1 FROM collection_attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
-    if known:
-        return collection_result(attempt_id, request_hash)
+    store = durable_client()  # Validate the exact reviewed configuration before work.
     try:
         acquire_operation()
     except OperationBusy:
-        # A simultaneous request may have checkpointed the same UUID since the
-        # first read. Return that record rather than competing with its worker.
-        with attempt_database() as conn:
-            known = conn.execute("SELECT 1 FROM collection_attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
-        if known:
-            return collection_result(attempt_id, request_hash)
+        # Read-only replay stays available during work, but it cannot grant work.
+        saved = store.read(attempt_id, request_hash)
+        if saved["state"] != "UNAVAILABLE":
+            return saved
         raise
     try:
-        with attempt_database() as conn:
-            known = conn.execute("SELECT 1 FROM collection_attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
-            if known:
-                return collection_result(attempt_id, request_hash)
-            if conn.execute("SELECT COUNT(*) FROM collection_attempts").fetchone()[0] >= COLLECTION_ATTEMPT_LIMIT:
-                raise AttemptCapacity("ATTEMPT_CAPACITY_REACHED")
-            # Expiry removes response bodies only. Hash tombstones cannot become
-            # new work, even after their seven-day readback window expires.
-            conn.execute("UPDATE collection_attempts SET state='UNAVAILABLE',response_json=NULL,error_code='RESULT_UNAVAILABLE' WHERE state='COMPLETE' AND completed_epoch<?",
-                         (time.time() - COLLECTION_RESULT_SECONDS,))
-            started = result_envelope(attempt_id, request_hash, "STARTED", error_code=None)
-            conn.execute("INSERT INTO collection_attempts(attempt_id,request_sha256,state,created_epoch,response_json) VALUES(?,?,'STARTED',?,?)",
-                         (attempt_id, request_hash, time.time(), bounded_result_json(started)))
+        execution_id = str(uuid.uuid4())
+        claimed = store.claim(attempt_id, execution_id, params, request_hash)
+        # Claim POST is intentionally never retried, including after a lost ACK.
+        if claimed["claimed"] is not True:
+            return claimed["envelope"]
         try:
             result = _collect_admitted(params["max_sources"], params["skip_sources"], params["resume_after_sources"])
-            return _save_attempt_result(attempt_id, request_hash, result=result)
+            terminal = result_envelope(attempt_id, request_hash, "COMPLETE", timestamp(), result, None)
+            validate_envelope(terminal, attempt_id, request_hash)
         except Exception as exc:
-            # A commit can have succeeded before its acknowledgement was lost.
-            # Independently read it before recording failure or returning.
-            saved = collection_result(attempt_id, request_hash)
-            if saved["state"] == "COMPLETE":
+            code = (str(exc) if isinstance(exc, InvalidEnvelope) and str(exc) in
+                    ("COLLECTION_RESULT_LIMIT", "INVALID_COLLECTION_RESULT") else public_failure(exc).upper())
+            terminal = result_envelope(attempt_id, request_hash, "FAILED", timestamp(), error_code=code)
+        # Do not convert persistence failure into another terminal write. In
+        # particular, a committed COMPLETE must never be overwritten by FAILED.
+        try:
+            return store.finalize(attempt_id, execution_id, terminal)
+        except DurableStoreError as exc:
+            if not exc.uncertain:
+                raise
+            # One GET resolves a potentially committed finalization, without
+            # re-claiming, re-finalizing, refreshing timestamps or rescanning.
+            try:
+                saved = store.read(attempt_id, request_hash)
+            except Exception:
+                raise DurableStoreError("DURABLE_FINALIZE_UNRESOLVED") from None
+            if canonical_json(saved) == canonical_json(terminal):
                 return saved
-            if saved["state"] != "STARTED":
-                return saved
-            return _save_attempt_result(attempt_id, request_hash, error_code=public_failure(exc).upper())
+            if saved["state"] in ("COMPLETE", "FAILED"):
+                raise DurableStoreError("DURABLE_RESULT_CONFLICT", 409) from None
+            raise DurableStoreError("DURABLE_FINALIZE_UNRESOLVED") from None
     finally:
         # ThreadPoolExecutor's context in _collect_admitted has joined all
         # source work before this point, including exceptional exits.
@@ -1016,27 +1019,36 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
     def do_GET(self):
-        if self.path.startswith("/v1/collection-results/"):
-            expected = os.getenv("CAREEROPS_BRIDGE_TOKEN", "")
-            supplied = self.headers.get("X-CareerOps-Token", "")
-            if len(expected) < 32 or not hmac.compare_digest(expected, supplied):
+        legacy_prefix = "/v1/legacy-collection-results/"
+        durable_prefix = "/v1/collection-results/"
+        if self.path.startswith((durable_prefix, legacy_prefix)):
+            if not authorized(self.headers):
                 return self.json(403, {"ok": False, "error": "unauthorized"})
             try:
-                return self.json(200, collection_result(self.path.removeprefix("/v1/collection-results/")))
+                authorities = self.headers.get_all("X-CareerOps-Result-Authority", [])
+                if len(authorities) > 1 or (authorities and authorities[0] != "legacy-1.4"):
+                    raise ValueError("INVALID_RESULT_AUTHORITY")
+                explicit_legacy_path = self.path.startswith(legacy_prefix)
+                prefix = legacy_prefix if explicit_legacy_path else durable_prefix
+                # Explicit historical selection supports a staged v1.4/v1.5
+                # rollout. It is never inferred from a durable-store failure.
+                legacy = explicit_legacy_path or authorities == ["legacy-1.4"]
+                read = legacy_collection_result if legacy else collection_result
+                return self.json(200, read(self.path.removeprefix(prefix)))
+            except DurableStoreError as exc:
+                return self.json(exc.status, {"ok": False, "error": exc.code})
             except ValueError:
                 return self.json(400, {"ok": False, "error": "bad_request"})
             except Exception:
                 return self.json(503, {"ok": False, "error": "unavailable"})
         if self.path == "/v1/agent-status":
-            expected = os.getenv("CAREEROPS_BRIDGE_TOKEN", "")
-            supplied = self.headers.get("X-CareerOps-Token", "")
-            if len(expected) < 32 or not hmac.compare_digest(expected, supplied):
+            if not authorized(self.headers):
                 return self.json(403, {"ok": False, "error": "unauthorized"})
             return self.json(200, get_adapter_status())
         if self.path != "/healthz":
             return self.json(404, {"ok": False})
         return self.json(200, {
-            "ok": True, "component": "careerops-research-bridge", "version": "1.4",
+            "ok": True, "component": "careerops-research-bridge", "version": "1.5",
             "scrapling_installed": installed("scrapling"),
             "scrapegraphai_installed": installed("scrapegraphai"),
             "agent_reach_installed": shutil.which("agent-reach") is not None,
@@ -1046,9 +1058,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path not in ("/v1/collect", "/v1/agent-probe", "/v1/model-probe"):
             return self.json(404, {"ok": False})
-        expected = os.getenv("CAREEROPS_BRIDGE_TOKEN", "")
-        supplied = self.headers.get("X-CareerOps-Token", "")
-        if len(expected) < 32 or not hmac.compare_digest(expected, supplied):
+        if not authorized(self.headers):
             return self.json(403, {"ok": False, "error": "unauthorized"})
         if self.path in ("/v1/model-probe", "/v1/agent-probe"):
             try:
@@ -1059,15 +1069,17 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             if length < 0 or length > 8192:
                 return self.json(413, {"ok": False, "error": "too_large"})
-            request = json.loads(self.rfile.read(length) or b"{}")
+            request = strict_json(self.rfile.read(length) or b"{}")
             if not isinstance(request, dict) or set(request) - {"max_sources","skip_sources","resume_after_sources","attempt_id"}:
                 raise ValueError("invalid request")
             limit = request.get("max_sources", 2)
             if type(limit) is not int or limit < 1 or limit > 2:
                 raise ValueError("invalid max_sources")
-            if "attempt_id" in request:
-                return self.json(200, collect_attempt(request["attempt_id"], limit, request.get("skip_sources", []), request.get("resume_after_sources")))
-            return self.json(200, collect(limit, request.get("skip_sources", []), request.get("resume_after_sources")))
+            if "attempt_id" not in request:
+                raise ValueError("ATTEMPT_ID_REQUIRED")
+            return self.json(200, collect_attempt(request["attempt_id"], limit, request.get("skip_sources", []), request.get("resume_after_sources")))
+        except DurableStoreError as exc:
+            return self.json(exc.status, {"ok": False, "error": exc.code})
         except AttemptConflict:
             return self.json(409, {"ok": False, "error": "ATTEMPT_PARAMETERS_CHANGED"})
         except (OperationBusy, AttemptCapacity) as exc:

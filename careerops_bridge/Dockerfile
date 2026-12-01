@@ -39,6 +39,7 @@ RUN mkdir -p /opt/ollama/models && \
     kill $(cat /tmp/ollama-build.pid) && \
     chmod -R a+rX /opt/ollama/models
 COPY bridge_adapters.py ./bridge_adapters.py
+COPY durable_store.py ./durable_store.py
 COPY server.py ./server.py
 COPY model_probe.py ./model_probe.py
 COPY model_smoke.py ./model_smoke.py
@@ -50,7 +51,8 @@ RUN set -eu; ollama serve >/tmp/model-smoke-ollama.log 2>&1 & pid=$!; \
 COPY test_bridge.py ./test_bridge.py
 COPY test_parser_repair.py ./test_parser_repair.py
 COPY test_collection_recovery.py ./test_collection_recovery.py
-RUN python -m py_compile server.py bridge_adapters.py model_probe.py && python -m unittest -v test_bridge test_parser_repair test_collection_recovery
+COPY test_durable_store.py ./test_durable_store.py
+RUN python -m py_compile server.py bridge_adapters.py model_probe.py durable_store.py && python -m unittest -v test_bridge test_parser_repair test_collection_recovery test_durable_store
 COPY start.sh ./start.sh
 RUN sh -n /app/start.sh
 RUN useradd -u 10001 -m careerops && \

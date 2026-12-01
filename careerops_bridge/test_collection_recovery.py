@@ -1,5 +1,6 @@
-"""Offline recovery/admission integration tests against actual handlers and SQLite."""
+"""Offline handler/admission regressions plus explicit legacy SQLite readback."""
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -10,10 +11,12 @@ import threading
 import time
 import unittest
 import uuid
+from email.message import Message
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import server
+import durable_store
 
 
 TOKEN = "offline-test-token-" + "x" * 40
@@ -24,11 +27,13 @@ def identifier():
     return str(uuid.uuid4())
 
 
-def handler(path, payload=None, token=TOKEN, writer=None):
+def handler(path, payload=None, token=TOKEN, writer=None, extra_headers=()):
     item = server.Handler.__new__(server.Handler)
     raw = json.dumps(payload).encode() if payload is not None else b""
     item.path = path
-    item.headers = {"Content-Length": str(len(raw)), "X-CareerOps-Token": token}
+    item.headers = Message()
+    for key, value in [("Content-Length", str(len(raw))), ("X-CareerOps-Token", token), *extra_headers]:
+        item.headers[key] = value
     item.rfile = io.BytesIO(raw)
     item.wfile = writer or io.BytesIO()
     item.send_response = Mock()
@@ -37,16 +42,59 @@ def handler(path, payload=None, token=TOKEN, writer=None):
     return item
 
 
-def invoke(path, payload=None, token=TOKEN, method="POST"):
-    item = handler(path, payload, token)
+def invoke(path, payload=None, token=TOKEN, method="POST", extra_headers=()):
+    item = handler(path, payload, token, extra_headers=extra_headers)
     (item.do_GET if method == "GET" else item.do_POST)()
     return item.send_response.call_args.args[0], json.loads(item.wfile.getvalue())
+
+
+class MemoryStore:
+    """Unit-test store only; real cross-process/HTTP cases live in the other suite."""
+    def __init__(self):
+        self.rows, self.expired, self.limit = {}, set(), 1000
+        self.lock = threading.RLock()
+
+    def read(self, attempt, expected_hash=None):
+        with self.lock:
+            row = self.rows.get(attempt)
+            if row and expected_hash and row["hash"] != expected_hash:
+                raise durable_store.DurableStoreError("ATTEMPT_PARAMETERS_CHANGED", 409)
+            if row is None or attempt in self.expired:
+                return server.result_envelope(attempt)
+            return copy.deepcopy(row["envelope"])
+
+    def claim(self, attempt, execution, request, hashed):
+        with self.lock:
+            if attempt in self.rows:
+                if self.rows[attempt]["hash"] != hashed:
+                    raise durable_store.DurableStoreError("ATTEMPT_PARAMETERS_CHANGED", 409)
+                envelope = (server.result_envelope(attempt) if attempt in self.expired
+                            else copy.deepcopy(self.rows[attempt]["envelope"]))
+                return {"schema": durable_store.CLAIM_SCHEMA, "claimed": False, "envelope": envelope}
+            if len(self.rows) >= self.limit:
+                raise durable_store.DurableStoreError("ATTEMPT_CAPACITY_REACHED", 429)
+            self.rows[attempt] = {"hash": hashed, "execution": execution,
+                                  "envelope": server.result_envelope(attempt, hashed, "STARTED", error_code=None)}
+            return {"schema": durable_store.CLAIM_SCHEMA, "claimed": True,
+                    "envelope": copy.deepcopy(self.rows[attempt]["envelope"])}
+
+    def finalize(self, attempt, execution, envelope):
+        with self.lock:
+            durable_store.validate_envelope(envelope, attempt)
+            row = self.rows[attempt]
+            if row["execution"] != execution or row["hash"] != envelope["request_sha256"]:
+                raise durable_store.DurableStoreError("DURABLE_RESULT_CONFLICT", 409)
+            if row["envelope"]["state"] != "STARTED" and row["envelope"] != envelope:
+                raise durable_store.DurableStoreError("DURABLE_RESULT_CONFLICT", 409)
+            row["envelope"] = copy.deepcopy(envelope)
+            return copy.deepcopy(envelope)
 
 
 class RecoveryFixture(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
-        self.patches = [patch.object(server, "DB_PATH", Path(self.folder.name) / "bridge.sqlite"),
+        self.store = MemoryStore()
+        self.patches = [patch.object(server, "durable_client", return_value=self.store), patch.object(server, "DB_PATH", Path(self.folder.name) / "bridge.sqlite"),
                         patch.object(server, "OPERATION_ADMISSION", threading.Lock()),
                         patch.object(server, "MODEL_PROBE_ACTIVE", False),
                         patch.object(server, "AGENT_PROBE_ACTIVE", False),
@@ -62,15 +110,13 @@ class RecoveryFixture(unittest.TestCase):
         self.folder.cleanup()
 
     def records(self):
-        with sqlite3.connect(server.DB_PATH) as conn:
-            return conn.execute("SELECT * FROM collection_attempts ORDER BY attempt_id").fetchall()
+        return copy.deepcopy([self.store.rows[k] for k in sorted(self.store.rows)])
 
 
 class RecoveryTests(RecoveryFixture):
     def test_source_error_logs_keep_safe_failure_code_without_response_text(self):
         source = ("Synthetic", "HTML", "", "https://example.test/jobs")
-        for message, expected in [("RESPONSE_LIMIT", "RESPONSE_LIMIT"),
-                                  ("FEED_SCHEMA_INVALID", "FEED_SCHEMA_INVALID"),
+        for message, expected in [("RESPONSE_LIMIT", "RESPONSE_LIMIT"), ("FEED_SCHEMA_INVALID", "FEED_SCHEMA_INVALID"),
                                   ("Private remote response body", "ValueError")]:
             log = io.StringIO()
             with patch.object(server, "scan_source", side_effect=ValueError(message)), contextlib.redirect_stdout(log):
@@ -80,11 +126,10 @@ class RecoveryTests(RecoveryFixture):
             self.assertEqual((record["event"], record["code"], record["error_type"]), ("source_scan_error", expected, "ValueError"))
             self.assertNotIn("Private remote response body", log.getvalue())
 
-    def test_legacy_response_stays_unchanged_and_creates_no_outbox_attempt(self):
-        with patch.object(server, "_collect_admitted", return_value=EMPTY) as collect:
-            status, result = invoke("/v1/collect", {"max_sources": 1})
-        self.assertEqual((status, result), (200, EMPTY))
-        collect.assert_called_once_with(1, [], [])
+    def test_unbound_collection_is_rejected_without_source_or_store_write(self):
+        with patch.object(server, "_collect_admitted") as collect:
+            self.assertEqual(invoke("/v1/collect", {"max_sources": 1})[0], 400)
+        collect.assert_not_called()
         self.assertEqual(self.records(), [])
 
     def test_completed_result_is_saved_before_http_write_and_replayed_byte_exactly(self):
@@ -93,9 +138,8 @@ class RecoveryTests(RecoveryFixture):
         written = []
         class LostResponse:
             def write(inner, raw):
-                rows = self.records()
-                self.assertEqual(rows[0][2], "COMPLETE")
-                self.assertEqual(rows[0][5].encode("utf-8"), raw)
+                self.assertEqual(self.store.rows[attempt]["envelope"]["state"], "COMPLETE")
+                self.assertEqual(server.canonical_json(self.store.rows[attempt]["envelope"]).encode(), raw)
                 written.append(raw)
                 raise BrokenPipeError("Synthetic lost HTTP response")
         with patch.object(server, "_collect_admitted", return_value=EMPTY) as collect:
@@ -108,12 +152,12 @@ class RecoveryTests(RecoveryFixture):
         self.assertEqual(second.wfile.getvalue(), written[0])
         self.assertEqual(third.wfile.getvalue(), written[0])
         self.assertEqual(collect.call_count, 1)
-        result = json.loads(written[0])
         canonical = '{"max_sources":2,"resume_after_sources":[],"skip_sources":["https://example.test/é"]}'
-        self.assertEqual(result["request_sha256"], hashlib.sha256(canonical.encode("utf-8")).hexdigest())
-        self.assertEqual(result["state"], "COMPLETE")
+        result = json.loads(written[0])
+        self.assertEqual(result["request_sha256"], hashlib.sha256(canonical.encode()).hexdigest())
         self.assertEqual(result["result"], EMPTY)
-        self.assertLessEqual(len(written[0]), 65536)
+        with sqlite3.connect(server.DB_PATH) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM collection_attempts").fetchone()[0], 0)
 
     def test_parameter_changes_including_order_conflict_without_scanning(self):
         attempt = identifier()
@@ -130,59 +174,70 @@ class RecoveryTests(RecoveryFixture):
             first = server.collect_attempt(attempt, 1)
             second = server.collect_attempt(attempt, 1)
         self.assertEqual(first, second)
-        self.assertEqual(first["state"], "FAILED")
-        self.assertEqual(first["error_code"], "RUNTIMEERROR")
-        self.assertIsNone(first["result"])
+        self.assertEqual((first["state"], first["error_code"], first["result"]), ("FAILED", "RUNTIMEERROR", None))
         self.assertEqual(collect.call_count, 1)
 
-    def test_lost_checkpoint_commit_ack_reads_saved_completion_before_failure(self):
+    def test_lost_finalization_ack_reads_once_without_second_finalize(self):
         attempt = identifier()
-        original = server._save_attempt_result
-        def lost_ack(*args, **kwargs):
-            original(*args, **kwargs)
-            raise OSError("Synthetic lost commit acknowledgement")
-        with patch.object(server, "_collect_admitted", return_value=EMPTY) as collect, patch.object(server, "_save_attempt_result", side_effect=lost_ack) as save:
+        original = self.store.finalize
+        def lost_ack(*args):
+            original(*args)
+            raise durable_store.DurableStoreError(uncertain=True)
+        with patch.object(server, "_collect_admitted", return_value=EMPTY) as collect, \
+             patch.object(self.store, "finalize", side_effect=lost_ack) as save, \
+             patch.object(self.store, "read", wraps=self.store.read) as read:
             result = server.collect_attempt(attempt, 1)
         self.assertEqual(result["state"], "COMPLETE")
-        self.assertEqual(server.collection_result(attempt), result)
-        self.assertEqual((collect.call_count, save.call_count), (1, 1))
+        self.assertEqual((collect.call_count, save.call_count, read.call_count), (1, 1, 1))
 
-    def test_unwritable_final_checkpoint_leaves_started_tombstone_without_rescan(self):
+    def test_unwritten_finalize_leaves_started_without_rescan_or_local_fallback(self):
         attempt = identifier()
-        with patch.object(server, "_collect_admitted", return_value=EMPTY) as collect, patch.object(server, "_save_attempt_result", side_effect=OSError("Synthetic disk failure")):
-            with self.assertRaises(OSError):
+        with patch.object(server, "_collect_admitted", return_value=EMPTY) as collect, \
+             patch.object(self.store, "finalize", side_effect=durable_store.DurableStoreError(uncertain=True)) as finalize:
+            with self.assertRaisesRegex(durable_store.DurableStoreError, "DURABLE_FINALIZE_UNRESOLVED"):
                 server.collect_attempt(attempt, 1)
             self.assertEqual(server.collect_attempt(attempt, 1)["state"], "STARTED")
-            self.assertEqual(collect.call_count, 1)
-        self.assertEqual(server.collection_result(attempt)["state"], "STARTED")
+            self.assertEqual((collect.call_count, finalize.call_count), (1, 1))
+        with sqlite3.connect(server.DB_PATH) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM collection_attempts").fetchone()[0], 0)
 
-    def test_oversized_result_fails_explicitly_instead_of_returning_a_prefix(self):
-        with patch.object(server, "_collect_admitted", return_value={**EMPTY, "oversize": "x" * 65536}):
-            result = server.collect_attempt(identifier(), 1)
-        self.assertEqual((result["state"], result["error_code"]), ("FAILED", "COLLECTION_RESULT_LIMIT"))
-        self.assertIsNone(result["result"])
-        self.assertLess(len(server.bounded_result_json(result)), 65536)
+    def test_lost_claim_response_does_not_start_sources_or_get_permission(self):
+        original = self.store.claim
+        def lost(*args):
+            original(*args)
+            raise durable_store.DurableStoreError(uncertain=True)
+        with patch.object(self.store, "claim", side_effect=lost) as claim, \
+             patch.object(self.store, "read", wraps=self.store.read) as read, \
+             patch.object(server, "_collect_admitted") as collect:
+            self.assertEqual(invoke("/v1/collect", {"attempt_id": identifier()})[0], 503)
+        self.assertEqual(claim.call_count, 1)
+        read.assert_not_called()
+        collect.assert_not_called()
+        self.assertEqual(len(self.records()), 1)
 
-    def test_expired_get_is_read_only_and_keeps_hash_tombstone(self):
+    def test_oversized_or_invalid_output_becomes_failed_not_a_prefix(self):
+        for value, code in [({**EMPTY, "oversize": "x" * 65536}, "COLLECTION_RESULT_LIMIT"),
+                            ({**EMPTY, "extra": True}, "INVALID_COLLECTION_RESULT")]:
+            with patch.object(server, "_collect_admitted", return_value=value):
+                result = server.collect_attempt(identifier(), 1)
+            self.assertEqual((result["state"], result["error_code"], result["result"]), ("FAILED", code, None))
+
+    def test_unknown_and_expired_gets_are_read_only(self):
+        attempt = identifier()
+        with patch.object(server, "_collect_admitted", return_value=EMPTY):
+            server.collect_attempt(attempt, 1)
+        self.store.expired.add(attempt)
+        before = copy.deepcopy(self.store.rows)
+        for target in [attempt, identifier()]:
+            self.assertEqual(invoke("/v1/collection-results/" + target, method="GET")[1]["state"], "UNAVAILABLE")
+        self.assertEqual(self.store.rows, before)
+        with self.assertRaises(durable_store.DurableStoreError):
+            server.collect_attempt(attempt, 2)
+
+    def test_capacity_fails_closed_and_does_not_evict_existing_results(self):
+        self.store.limit = 1
         attempt = identifier()
         with patch.object(server, "_collect_admitted", return_value=EMPTY) as collect:
-            original = server.collect_attempt(attempt, 1)
-            with sqlite3.connect(server.DB_PATH) as conn:
-                conn.execute("UPDATE collection_attempts SET completed_epoch=? WHERE attempt_id=?", (time.time() - server.COLLECTION_RESULT_SECONDS - 1, attempt))
-            before = self.records()
-            status, result = invoke("/v1/collection-results/" + attempt, method="GET")
-            self.assertEqual((status, result["state"], result["error_code"]), (200, "UNAVAILABLE", "RESULT_UNAVAILABLE"))
-            self.assertIsNone(result["request_sha256"])
-            self.assertEqual(self.records(), before)
-            self.assertEqual(server.collect_attempt(attempt, 1), result)
-            with self.assertRaises(server.AttemptConflict):
-                server.collect_attempt(attempt, 2)
-            self.assertEqual(collect.call_count, 1)
-            self.assertNotEqual(original["completed_utc"], None)
-
-    def test_capacity_fails_closed_without_evicting_any_attempt(self):
-        attempt = identifier()
-        with patch.object(server, "COLLECTION_ATTEMPT_LIMIT", 1), patch.object(server, "_collect_admitted", return_value=EMPTY) as collect:
             old = server.collect_attempt(attempt, 1)
             before = self.records()
             status, data = invoke("/v1/collect", {"attempt_id": identifier(), "max_sources": 1})
@@ -191,58 +246,137 @@ class RecoveryTests(RecoveryFixture):
             self.assertEqual(server.collect_attempt(attempt, 1), old)
             self.assertEqual(collect.call_count, 1)
 
-    def test_restart_marks_started_failed_and_keeps_completed_result_immutable(self):
+    def test_restart_and_empty_local_database_preserve_remote_started_and_complete(self):
         first, second = identifier(), identifier()
         with patch.object(server, "_collect_admitted", return_value=EMPTY) as collect:
             completed = server.collect_attempt(first, 1)
             params = server.collection_parameters(1)
-            hashed = hashlib.sha256(server.canonical_json(params).encode()).hexdigest()
-            with sqlite3.connect(server.DB_PATH) as conn:
-                conn.execute("INSERT INTO collection_attempts(attempt_id,request_sha256,state,created_epoch) VALUES(?,?,'STARTED',?)", (second, hashed, time.time()))
+            self.store.claim(second, identifier(), params, durable_store.request_hash(params))
+            server.DB_PATH.unlink()
             server.init_db()
-            failed = server.collect_attempt(second, 1)
-            self.assertEqual((failed["state"], failed["error_code"]), ("FAILED", "PROCESS_RESTARTED"))
+            self.assertEqual(server.collect_attempt(second, 1)["state"], "STARTED")
             self.assertEqual(server.collection_result(first), completed)
             self.assertEqual(collect.call_count, 1)
 
-    def test_unknown_or_missing_after_cache_loss_get_does_not_write_or_scan(self):
-        before = self.records()
-        with patch.object(server, "_collect_admitted", side_effect=AssertionError("GET may not collect")):
-            status, data = invoke("/v1/collection-results/" + identifier(), method="GET")
-        self.assertEqual((status, data["state"]), (200, "UNAVAILABLE"))
-        self.assertEqual(self.records(), before)
+    def test_durable_configuration_failure_does_not_fall_back_to_legacy_record(self):
+        attempt = identifier()
+        original = self.seed_legacy(attempt)
+        with patch.object(server, "durable_client", side_effect=durable_store.DurableStoreError("DURABLE_STORE_CONFIG_REQUIRED")):
+            self.assertEqual(invoke("/v1/collection-results/" + attempt, method="GET")[0], 503)
+            self.assertEqual(invoke("/v1/collect", {"attempt_id": attempt})[0], 503)
+            self.assertEqual(invoke("/v1/legacy-collection-results/" + attempt, method="GET"), (200, original))
 
-    def test_missing_database_get_returns_unavailable_without_creating_a_file(self):
-        server.DB_PATH.unlink()
-        with patch.object(server, "_collect_admitted", side_effect=AssertionError("GET may not collect")):
-            status, data = invoke("/v1/collection-results/" + identifier(), method="GET")
-        self.assertEqual((status, data["state"]), (200, "UNAVAILABLE"))
-        self.assertFalse(server.DB_PATH.exists())
+    def seed_legacy(self, attempt):
+        hashed = durable_store.request_hash(server.collection_parameters(1))
+        envelope = server.result_envelope(attempt, hashed, "COMPLETE", server.timestamp(), EMPTY, None)
+        with sqlite3.connect(server.DB_PATH) as conn:
+            conn.execute("INSERT INTO collection_attempts VALUES(?,?,?, ?,?,?,?)", (attempt, hashed, "COMPLETE", time.time(), time.time(), server.canonical_json(envelope), None))
+        return envelope
 
-    def test_get_uses_read_only_sqlite_and_does_not_recreate_missing_schema(self):
+    def test_legacy_get_is_exact_authenticated_and_read_only(self):
+        attempt = identifier()
+        saved = self.seed_legacy(attempt)
+        before = server.DB_PATH.read_bytes()
+        with patch.object(server, "durable_client", side_effect=AssertionError("Legacy reads cannot use remote store")):
+            self.assertEqual(invoke("/v1/legacy-collection-results/" + attempt, method="GET"), (200, saved))
+            self.assertEqual(invoke("/v1/legacy-collection-results/" + attempt, token="wrong", method="GET")[0], 403)
+        self.assertEqual(server.DB_PATH.read_bytes(), before)
+        with sqlite3.connect(server.DB_PATH) as conn:
+            conn.execute("UPDATE collection_attempts SET completed_epoch=?", (time.time() - server.COLLECTION_RESULT_SECONDS - 1,))
+        before = server.DB_PATH.read_bytes()
+        self.assertEqual(invoke("/v1/legacy-collection-results/" + attempt, method="GET")[1]["state"], "UNAVAILABLE")
+        self.assertEqual(server.DB_PATH.read_bytes(), before)
+
+    def test_original_path_explicit_legacy_authority_is_authenticated_exact_and_read_only(self):
+        attempt = identifier()
+        saved = self.seed_legacy(attempt)
+        before = server.DB_PATH.read_bytes()
+        selected = [("X-CareerOps-Result-Authority", "legacy-1.4")]
+        with patch.object(server, "durable_client") as remote, patch.object(server, "_collect_admitted") as collect:
+            self.assertEqual(invoke("/v1/collection-results/" + attempt, method="GET", extra_headers=selected), (200, saved))
+            self.assertEqual(invoke("/v1/collection-results/" + identifier(), method="GET", extra_headers=selected)[1]["state"], "UNAVAILABLE")
+            self.assertEqual(invoke("/v1/collection-results/" + attempt, token="wrong", method="GET", extra_headers=selected)[0], 403)
+        self.assertEqual(server.DB_PATH.read_bytes(), before)
+        self.assertEqual(self.records(), [])
+        remote.assert_not_called()
+        collect.assert_not_called()
+
+    def test_original_path_without_selector_stays_durable_even_with_known_legacy_record(self):
+        attempt = identifier()
+        self.seed_legacy(attempt)
+        before = server.DB_PATH.read_bytes()
+        with patch.object(server, "legacy_collection_result") as legacy, patch.object(self.store, "read", wraps=self.store.read) as read:
+            self.assertEqual(invoke("/v1/collection-results/" + attempt, method="GET"), (200, server.result_envelope(attempt)))
+        read.assert_called_once_with(attempt, None)
+        legacy.assert_not_called()
+        self.assertEqual(server.DB_PATH.read_bytes(), before)
+        self.assertEqual(self.records(), [])
+
+    def test_unknown_or_duplicate_authority_rejects_before_either_store(self):
+        header = "X-CareerOps-Result-Authority"
+        cases = [[(header, value)] for value in ["", "durable-1.5", "Legacy-1.4", "legacy-1.4 ", "legacy-1.4, legacy-1.4"]]
+        cases += [[(header, "legacy-1.4"), (header, "legacy-1.4")],
+                  [(header, "legacy-1.4"), (header.lower(), "legacy-1.4")],
+                  [(header, "unknown"), (header, "legacy-1.4")]]
+        with patch.object(server, "durable_client") as remote, patch.object(server, "attempt_database") as local:
+            for prefix in ["/v1/collection-results/", "/v1/legacy-collection-results/"]:
+                for extra in cases:
+                    self.assertEqual(invoke(prefix + identifier(), method="GET", extra_headers=extra),
+                                     (400, {"ok": False, "error": "bad_request"}))
+                self.assertEqual(invoke(prefix + identifier(), token="wrong", method="GET", extra_headers=cases[-1])[0], 403)
+        remote.assert_not_called()
+        local.assert_not_called()
+        self.assertEqual(self.records(), [])
+
+    def test_missing_legacy_database_and_schema_reads_do_not_create_or_write(self):
         with sqlite3.connect(server.DB_PATH) as conn:
             conn.execute("DROP TABLE collection_attempts")
         before = server.DB_PATH.read_bytes()
-        status, data = invoke("/v1/collection-results/" + identifier(), method="GET")
-        self.assertEqual((status, data["state"]), (200, "UNAVAILABLE"))
+        self.assertEqual(invoke("/v1/legacy-collection-results/" + identifier(), method="GET")[1]["state"], "UNAVAILABLE")
         self.assertEqual(server.DB_PATH.read_bytes(), before)
-        with server.attempt_database(readonly=True) as conn:
-            with self.assertRaises(sqlite3.OperationalError):
-                conn.execute("CREATE TABLE forbidden (value TEXT)")
+        server.DB_PATH.unlink()
+        self.assertEqual(invoke("/v1/legacy-collection-results/" + identifier(), method="GET")[1]["state"], "UNAVAILABLE")
+        self.assertFalse(server.DB_PATH.exists())
 
-    def test_result_get_requires_auth_and_rejects_noncanonical_ids(self):
-        with patch.object(server, "collection_result") as read:
-            for token in ["", "wrong-token"]:
-                self.assertEqual(invoke("/v1/collection-results/" + identifier(), token=token, method="GET")[0], 403)
-            read.assert_not_called()
-        for invalid in ["bad", identifier() + "?other=true", identifier().upper(), "../collect", uuid.uuid4().hex,
-                        "00000000-0000-0000-0000-000000000000", "12345678-1234-0123-8123-123456789abc",
-                        "12345678-1234-4123-7123-123456789abc"]:
-            with patch.object(server, "attempt_database", side_effect=AssertionError("Invalid UUID may not open SQLite")):
-                self.assertEqual(invoke("/v1/collection-results/" + invalid, method="GET")[0], 400)
-                self.assertEqual(invoke("/v1/collect", {"attempt_id": invalid})[0], 400)
+    def test_legacy_corrupt_record_is_safe_failure_without_writes_or_reexecution(self):
+        attempt = identifier()
+        self.seed_legacy(attempt)
+        with sqlite3.connect(server.DB_PATH) as conn:
+            conn.execute("UPDATE collection_attempts SET response_json=? WHERE attempt_id=?", ("not-json", attempt))
+        before = server.DB_PATH.read_bytes()
+        with patch.object(server, "_collect_admitted") as collect, patch.object(server, "durable_client") as remote:
+            status, result = invoke("/v1/legacy-collection-results/" + attempt, method="GET")
+        self.assertEqual((status, result["state"], result["error_code"]), (200, "FAILED", "RESULT_RECORD_INVALID"))
+        self.assertEqual(server.DB_PATH.read_bytes(), before)
+        collect.assert_not_called()
+        remote.assert_not_called()
 
-    def test_invalid_requests_have_no_attempt_record_or_discovery(self):
+    def test_legacy_restart_semantics_remain_separate_from_durable_state(self):
+        attempt = identifier()
+        original = self.seed_legacy(attempt)
+        with sqlite3.connect(server.DB_PATH) as conn:
+            conn.execute("UPDATE collection_attempts SET state='STARTED',completed_epoch=NULL,response_json=NULL WHERE attempt_id=?", (attempt,))
+        before = server.DB_PATH.read_bytes()
+        status, result = invoke("/v1/legacy-collection-results/" + attempt, method="GET")
+        self.assertEqual((status, result["state"], result["completed_utc"], result["error_code"]), (200, "STARTED", None, None))
+        self.assertEqual(server.DB_PATH.read_bytes(), before)
+        server.init_db()
+        status, result = invoke("/v1/legacy-collection-results/" + attempt, method="GET")
+        self.assertEqual((status, result["state"], result["error_code"]), (200, "FAILED", "PROCESS_RESTARTED"))
+        self.assertEqual(result["request_sha256"], original["request_sha256"])
+        self.assertEqual(self.records(), [])
+
+    def test_auth_and_invalid_uuid_reject_before_storage(self):
+        for path in ["/v1/collection-results/", "/v1/legacy-collection-results/"]:
+            with patch.object(server, "durable_client") as client, patch.object(server, "attempt_database") as local:
+                self.assertEqual(invoke(path + identifier(), token="wrong", method="GET")[0], 403)
+                for value in ["bad", identifier().upper(), identifier() + "?other=true", "../collect", uuid.uuid4().hex,
+                              "00000000-0000-0000-0000-000000000000", "12345678-1234-0123-8123-123456789abc"]:
+                    self.assertEqual(invoke(path + value, method="GET")[0], 400)
+                client.assert_not_called()
+                local.assert_not_called()
+
+    def test_invalid_requests_have_no_attempt_or_discovery(self):
         with patch.object(server, "_collect_admitted") as collect:
             for data in [{"attempt_id": "bad"}, {"attempt_id": identifier(), "max_sources": 3},
                          {"attempt_id": identifier(), "skip_sources": ["x"] * 33},
@@ -251,16 +385,6 @@ class RecoveryTests(RecoveryFixture):
                 self.assertEqual(invoke("/v1/collect", data)[0], 400)
             collect.assert_not_called()
         self.assertEqual(self.records(), [])
-
-    def test_corrupted_saved_record_is_failed_without_reexecution(self):
-        attempt = identifier()
-        with patch.object(server, "_collect_admitted", return_value=EMPTY) as collect:
-            server.collect_attempt(attempt, 1)
-            with sqlite3.connect(server.DB_PATH) as conn:
-                conn.execute("UPDATE collection_attempts SET response_json='not-json' WHERE attempt_id=?", (attempt,))
-            result = server.collect_attempt(attempt, 1)
-        self.assertEqual((result["state"], result["error_code"]), ("FAILED", "RESULT_RECORD_INVALID"))
-        self.assertEqual(collect.call_count, 1)
 
     def test_actual_collection_still_limits_sources_and_items_in_attempt_payload(self):
         from test_parser_repair import FEED, posting
@@ -288,8 +412,7 @@ class SharedAdmissionTests(RecoveryFixture):
                 self.assertTrue(entered.wait(1))
                 self.assertEqual(invoke("/v1/collect", {"attempt_id": attempt, "max_sources": 1})[1]["state"], "STARTED")
                 self.assertEqual(invoke("/v1/collection-results/" + attempt, method="GET")[1]["state"], "STARTED")
-                for path, data in [("/v1/collect", {"max_sources": 1}),
-                                   ("/v1/collect", {"attempt_id": identifier(), "max_sources": 1}),
+                for path, data in [("/v1/collect", {"attempt_id": identifier(), "max_sources": 1}),
                                    ("/v1/agent-probe", {}), ("/v1/model-probe", {})]:
                     started = time.monotonic()
                     self.assertEqual(invoke(path, data)[0], 429)
@@ -297,7 +420,7 @@ class SharedAdmissionTests(RecoveryFixture):
                 self.assertEqual(len(self.records()), 1)
                 with patch.object(server, "installed", return_value=True), patch.object(server.shutil, "which", return_value="synthetic"):
                     status, health = invoke("/healthz", method="GET")
-                self.assertEqual((status, health["version"]), (200, "1.4"))
+                self.assertEqual((status, health["version"]), (200, "1.5"))
             finally:
                 finish.set(); thread.join(2)
             self.assertFalse(thread.is_alive())
