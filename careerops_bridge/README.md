@@ -46,7 +46,7 @@ For staged rollout compatibility, authenticated `GET /v1/collection-results/{att
 
 SQLite still holds replaceable source cursor/status data. Historical local attempt rows may already be unavailable after Render replacement, restart or spin-down. Adding the durable store cannot recover lost v1.4 rows or make old results durable retroactively. Startup may mark an old local STARTED row `FAILED/PROCESS_RESTARTED` as v1.4 did; it never changes a durable STARTED claim. No new attempt row is written to SQLite by v1.5 collection.
 
-The existing three-second socket timeout is not an eight-second wall-clock guarantee for a complete batch. The readback protocol recovers completed responses without requiring another source scan. It does not make uninterruptible source I/O instantaneous.
+The durable-store client uses a bounded 12-second socket timeout to accommodate cold app-store startup, but never retries a claim or finalize. The owner's protocol-1.5 collection POST waits at most 50 seconds, while the original health preflight retains its 45-second bound. Diagnostics and historical reads are held for 120 seconds after a scan claim, preserving one-at-a-time admission. This is not an absolute 12-second transaction wall-clock guarantee and does not make external source I/O instantaneous; ambiguous acknowledgments remain recoverable only through the established read-only path.
 
 ## Verification and handoff
 

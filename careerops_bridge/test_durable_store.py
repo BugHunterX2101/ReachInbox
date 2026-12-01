@@ -115,6 +115,7 @@ class TransportTests(unittest.TestCase):
         request = call.args[0]
         self.assertEqual((request.method, request.full_url, request.data), ("GET", ds.REVIEWED_STORE_URL + "/" + attempt, None))
         self.assertEqual(request.get_header("X-careerops-token"), TOKEN)
+        self.assertEqual(ds.STORE_TIMEOUT, 12.0)
         self.assertEqual(call.kwargs, {"timeout": ds.STORE_TIMEOUT})
 
     def test_claim_response_is_exact_boolean_and_only_started_can_grant_work(self):

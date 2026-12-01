@@ -25,7 +25,7 @@ ENVELOPE_SCHEMA = "careerops.python-bridge.collection-result/v1"
 CLAIM_SCHEMA = "careerops.python-bridge.durable-claim/v1"
 ENVELOPE_BYTES = 65_536
 WIRE_BYTES = 71_680
-STORE_TIMEOUT = 3.0
+STORE_TIMEOUT = 12.0  # bounded cold-start budget for owner-private authenticated store; no retries
 ENVELOPE_KEYS = {"schema", "attempt_id", "request_sha256", "state", "completed_utc", "result", "error_code"}
 ITEM_KEYS = {"url", "company", "title", "location", "source_url", "extraction", "checked_utc", "status", "blocker"}
 
