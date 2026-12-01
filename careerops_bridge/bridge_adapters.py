@@ -67,12 +67,37 @@ def posting_url(value, ats, board):
         return None
 
 
+def technical_hint(title, description=""):
+    """Match the reviewed worker's technical families; title-only research is not proof."""
+    t, desc = norm(title), norm(description)
+    if re.search(r"\baccount executive\b", t):
+        return False
+    if re.search(r"software|backend|back end|front.?end|full.?stack|platform|infrastructure|distributed|machine learning|\bai\b|\bml\b|data engineer|data scien|quantitative developer|quant engineer|cyber|security engineer|devops|site reliability|\bsre\b|graduate engineer", t):
+        return True
+    research = bool(re.search(r"\bresearch(?:er| scientist| engineer)?\b", t))
+    quant = bool(re.search(r"\bquant(?:itative)?\b|systematic trading|algorithmic trading", t))
+    if quant and (research or re.search(r"\b(?:developer|engineer)\b", t)):
+        return True
+    if re.search(r"\btrading\b", t) and re.search(r"\b(?:developer|engineer)\b", t):
+        return True
+    ml = r"\bml\b|\bai\b|artificial intelligence|machine learning|deep learning|neural networks?"
+    if research and re.search(ml, t):
+        return True
+    if re.search(r"\bresearch (?:engineer|scientist)\b", t) and not re.search(r"\b(?:clinical|medical|market|consumer|user|ux|social)\b", t) and re.search(ml, desc):
+        return True
+    if re.search(r"\b(?:engineer|developer|scientist)\b", t) and re.search(r"\bllms?\b|large language|artificial intelligence|deep learning|agentic", t):
+        return True
+    if re.search(r"\bnext\.?js\b", t) and re.search(r"\b(?:developer|engineer)\b", t):
+        return True  # Preserve the already reviewed Next.js internship family.
+    return bool(re.search(r"\b(?:engineer|developer)\b", t) and re.search(r"\banalytics\b|business intelligence|forward.deployed", t))
+
+
 def eligible_hint(title, location, description=""):
     """Conservative lead filter, never a graduate eligibility or work-rights decision."""
     t, loc, desc = norm(title), norm(location), norm(description)
-    if not re.search(r"software|engineer|backend|developer|\bai\b|machine learning|full.stack|\bdata\b|devops|quant|platform|infrastructure", t):
+    if not technical_hint(t, desc):
         return False
-    if re.search(r"\b(senior|staff|principal|lead|director|manager)\b", t):
+    if re.search(r"\b(senior|sr|staff|principal|lead|director|manager|head of|vp|chief|architect)\b", t):
         return False
     india = bool(re.search(r"\b(india|bengaluru|bangalore|hyderabad|pune|mumbai|delhi|gurugram|gurgaon|chennai|noida|maharashtra|karnataka|telangana|gujarat|kerala|tamil nadu)\b", loc))
     overseas = bool(re.search(r"\b(united kingdom|uk|london|cambridge|edinburgh|manchester|canada|toronto|ottawa|waterloo|vancouver|montreal|montréal|calgary|england|scotland|wales|germany|berlin|munich|france|paris|netherlands|amsterdam|switzerland|zurich|zürich|geneva|lausanne|ireland|dublin|sweden|stockholm|norway|oslo|denmark|copenhagen|poland|warsaw|austria|vienna|belgium|brussels|finland|helsinki|czechia|prague|spain|madrid|portugal|lisbon|italy|milan|luxembourg)\b", loc))
@@ -83,6 +108,17 @@ def eligible_hint(title, location, description=""):
     return india and bool(re.search(r"\b(intern|internship|graduate|junior|associate|entry.level|early career|new grad|fresher|student)\b", t + " " + desc))
 
 
+def feed_request_url(source_url):
+    """Only the documented content query on an exact approved Greenhouse endpoint.
+
+    Receipt/source identity remains the existing canonical URL without a query.
+    """
+    source = next((feed for feed in APPROVED_FEEDS if feed[3] == source_url), None)
+    if source is None:
+        raise ValueError("UNREVIEWED_FEED")
+    return source_url + "?content=true" if source[1] == "GREENHOUSE" else source_url
+
+
 def parse_feed(payload, company, ats, board, source_url):
     """Standard public ATS response parsing with exact-board URL validation."""
     if (company, ats, board, source_url) not in APPROVED_FEEDS:
@@ -91,7 +127,9 @@ def parse_feed(payload, company, ats, board, source_url):
     if not isinstance(rows, list):
         raise ValueError("FEED_SCHEMA_INVALID")
     out, seen = [], set()
-    for row in rows[:500]:
+    # HTTP input remains bounded by the unchanged 900 KB transport limit.
+    # Inspect every delivered row rather than silently claiming a prefix is the feed.
+    for row in rows:
         if not isinstance(row, dict):
             continue
         if ats == "ASHBY":
@@ -100,6 +138,8 @@ def parse_feed(payload, company, ats, board, source_url):
             title, location, url = row.get("title"), row.get("location"), row.get("jobUrl")
             desc = row.get("descriptionPlain") or row.get("descriptionHtml")
         elif ats == "GREENHOUSE":
+            if "internal_job_id" in row and row["internal_job_id"] is None:
+                continue  # Greenhouse prospect posts are not an advertised job.
             loc = row.get("location")
             title, location, url, desc = row.get("title"), loc.get("name") if isinstance(loc, dict) else "", row.get("absolute_url"), row.get("content")
         elif ats == "LEVER":
@@ -108,15 +148,21 @@ def parse_feed(payload, company, ats, board, source_url):
             desc = row.get("descriptionPlain") or row.get("description")
         else:
             raise ValueError("UNSUPPORTED_ATS")
-        title, location, desc = clean(title, 220), clean(location, 200), clean(desc, 16000)
+        # Reject empty/malformed identities before costly normalization. This also
+        # keeps a near-limit payload of empty objects cheap to inspect fully.
+        if not isinstance(title, str) or not title.strip() or not isinstance(location, str) or not location.strip():
+            continue
         url = posting_url(url, ats, board)
+        if not url:
+            continue
+        # The description is internal only and remains within the delivered body
+        # bound. A late graduation condition must not disappear before filtering.
+        title, location, desc = clean(title, 220), clean(location, 200), clean(desc, 900000)
         if not url or url in seen or not eligible_hint(title, location, desc):
             continue
         seen.add(url)
         out.append({"url": url, "company": company, "title": title, "location": location,
                     "source_url": source_url, "extraction": "official-ats:" + ats.lower(), "description": desc})
-        if len(out) >= 12:
-            break
     return out
 
 

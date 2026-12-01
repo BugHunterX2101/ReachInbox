@@ -6,7 +6,9 @@ No Gmail/Sheets credentials, scheduler, contact harvesting or READY promotion.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hmac
+import hashlib
 import importlib.util
 import json
 import os
@@ -16,6 +18,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from html import unescape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,7 +27,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 from urllib.robotparser import RobotFileParser
 from urllib.error import HTTPError, URLError
-from bridge_adapters import (APPROVED_FEEDS, agent_read_verified, clean, eligible_hint as candidate_eligible,
+from bridge_adapters import (APPROVED_FEEDS, agent_read_verified, clean, feed_request_url, eligible_hint as candidate_eligible,
                              model_fields_grounded, norm, posting_url, reviewed_inventory, source_candidates)
 
 AGENT = "CareerOpsResearchBridge/1.0 (public jobs, read-only)"
@@ -55,6 +58,180 @@ AGENT_PROBE_LOCK = threading.Lock()
 AGENT_PROBE_ACTIVE = False
 MODEL_PROBE_LOCK = threading.Lock()
 MODEL_PROBE_ACTIVE = False
+OPERATION_ADMISSION = threading.Lock()
+COLLECTION_RESULT_SCHEMA = "careerops.python-bridge.collection-result/v1"
+COLLECTION_RESULT_BYTES = 65_536
+COLLECTION_RESULT_SECONDS = 7 * 24 * 60 * 60
+COLLECTION_ATTEMPT_LIMIT = 1_000
+
+
+class OperationBusy(Exception):
+    pass
+
+
+class AttemptConflict(Exception):
+    pass
+
+
+class AttemptCapacity(Exception):
+    pass
+
+
+def acquire_operation():
+    """Do not queue HTTP threads behind a collection or diagnostic worker."""
+    if not OPERATION_ADMISSION.acquire(blocking=False):
+        raise OperationBusy("OPERATION_BUSY")
+    if AGENT_PROBE_ACTIVE or MODEL_PROBE_ACTIVE:
+        OPERATION_ADMISSION.release()
+        raise OperationBusy("OPERATION_BUSY")
+
+
+def canonical_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def valid_attempt_id(value):
+    if not isinstance(value, str):
+        raise ValueError("INVALID_ATTEMPT_ID")
+    try:
+        parsed = uuid.UUID(value)
+    except (ValueError, AttributeError):
+        raise ValueError("INVALID_ATTEMPT_ID") from None
+    if str(parsed) != value or parsed.variant != uuid.RFC_4122 or parsed.version not in range(1, 9):
+        raise ValueError("INVALID_ATTEMPT_ID")
+    return value
+
+
+def collection_parameters(max_sources, skip_sources=None, resume_after_sources=None):
+    if type(max_sources) is not int or not 1 <= max_sources <= 2:
+        raise ValueError("INVALID_LIMIT")
+    skips = [] if skip_sources is None else skip_sources
+    resume = [] if resume_after_sources is None else resume_after_sources
+    validated_source_skips(skips)
+    resumed_cursor(SOURCE_INVENTORY, 0, resume)
+    return {"max_sources": max_sources, "resume_after_sources": list(resume), "skip_sources": list(skips)}
+
+
+def result_envelope(attempt_id, request_hash=None, state="UNAVAILABLE", completed_utc=None, result=None, error_code="RESULT_UNAVAILABLE"):
+    return {"schema": COLLECTION_RESULT_SCHEMA, "attempt_id": attempt_id,
+            "request_sha256": request_hash, "state": state, "completed_utc": completed_utc,
+            "result": result, "error_code": error_code}
+
+
+def bounded_result_json(envelope):
+    raw = canonical_json(envelope)
+    if len(raw.encode("utf-8")) > COLLECTION_RESULT_BYTES:
+        raise ValueError("COLLECTION_RESULT_LIMIT")
+    return raw
+
+
+@contextmanager
+def attempt_database(readonly=False):
+    # sqlite3's transaction context commits/rolls back but does not close the
+    # connection. Recovery requests must also release that local resource.
+    conn = (sqlite3.connect(DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)
+            if readonly else sqlite3.connect(DB_PATH))
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
+def collection_result(attempt_id, expected_hash=None):
+    """Read-only recovery; an absent or expired record never starts work."""
+    valid_attempt_id(attempt_id)
+    if not DB_PATH.is_file():
+        return result_envelope(attempt_id)
+    try:
+        with attempt_database(readonly=True) as conn:
+            row = conn.execute("SELECT request_sha256,state,completed_epoch,response_json,error_code FROM collection_attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+    except sqlite3.OperationalError as exc:
+        if not DB_PATH.is_file() or str(exc) == "no such table: collection_attempts":
+            return result_envelope(attempt_id)
+        raise
+    if row is None:
+        return result_envelope(attempt_id)
+    request_hash, state, completed_epoch, response_json, error_code = row
+    if expected_hash is not None and not hmac.compare_digest(request_hash, expected_hash):
+        raise AttemptConflict("ATTEMPT_PARAMETERS_CHANGED")
+    if state == "UNAVAILABLE" or (state == "COMPLETE" and (completed_epoch is None or time.time() - completed_epoch > COLLECTION_RESULT_SECONDS)):
+        return result_envelope(attempt_id)
+    if state == "STARTED":
+        return result_envelope(attempt_id, request_hash, "STARTED", error_code=None)
+    try:
+        saved = json.loads(response_json)
+        if (saved.get("schema") != COLLECTION_RESULT_SCHEMA or saved.get("attempt_id") != attempt_id
+                or saved.get("request_sha256") != request_hash or saved.get("state") != state):
+            raise ValueError("INVALID_RESULT_RECORD")
+        bounded_result_json(saved)
+        return saved
+    except (ValueError, TypeError, AttributeError):
+        return result_envelope(attempt_id, request_hash, "FAILED", error_code="RESULT_RECORD_INVALID")
+
+
+def _save_attempt_result(attempt_id, request_hash, result=None, error_code=None):
+    state = "FAILED" if error_code else "COMPLETE"
+    envelope = result_envelope(attempt_id, request_hash, state, timestamp(), result, error_code)
+    raw = bounded_result_json(envelope)
+    with attempt_database() as conn:
+        changed = conn.execute("UPDATE collection_attempts SET state=?,completed_epoch=?,response_json=?,error_code=? WHERE attempt_id=? AND request_sha256=? AND state='STARTED'",
+                               (state, time.time(), raw, error_code, attempt_id, request_hash)).rowcount
+    if changed != 1:
+        raise RuntimeError("RESULT_CHECKPOINT_NOT_WRITTEN")
+    return envelope
+
+
+def collect_attempt(attempt_id, max_sources, skip_sources=None, resume_after_sources=None):
+    """Bind one UUID to one request. Known UUIDs never execute a second scan."""
+    valid_attempt_id(attempt_id)
+    params = collection_parameters(max_sources, skip_sources, resume_after_sources)
+    request_hash = hashlib.sha256(canonical_json(params).encode("utf-8")).hexdigest()
+    # A saved/in-flight result is readable even while its original worker runs.
+    with attempt_database() as conn:
+        known = conn.execute("SELECT 1 FROM collection_attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+    if known:
+        return collection_result(attempt_id, request_hash)
+    try:
+        acquire_operation()
+    except OperationBusy:
+        # A simultaneous request may have checkpointed the same UUID since the
+        # first read. Return that record rather than competing with its worker.
+        with attempt_database() as conn:
+            known = conn.execute("SELECT 1 FROM collection_attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+        if known:
+            return collection_result(attempt_id, request_hash)
+        raise
+    try:
+        with attempt_database() as conn:
+            known = conn.execute("SELECT 1 FROM collection_attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+            if known:
+                return collection_result(attempt_id, request_hash)
+            if conn.execute("SELECT COUNT(*) FROM collection_attempts").fetchone()[0] >= COLLECTION_ATTEMPT_LIMIT:
+                raise AttemptCapacity("ATTEMPT_CAPACITY_REACHED")
+            # Expiry removes response bodies only. Hash tombstones cannot become
+            # new work, even after their seven-day readback window expires.
+            conn.execute("UPDATE collection_attempts SET state='UNAVAILABLE',response_json=NULL,error_code='RESULT_UNAVAILABLE' WHERE state='COMPLETE' AND completed_epoch<?",
+                         (time.time() - COLLECTION_RESULT_SECONDS,))
+            started = result_envelope(attempt_id, request_hash, "STARTED", error_code=None)
+            conn.execute("INSERT INTO collection_attempts(attempt_id,request_sha256,state,created_epoch,response_json) VALUES(?,?,'STARTED',?,?)",
+                         (attempt_id, request_hash, time.time(), bounded_result_json(started)))
+        try:
+            result = _collect_admitted(params["max_sources"], params["skip_sources"], params["resume_after_sources"])
+            return _save_attempt_result(attempt_id, request_hash, result=result)
+        except Exception as exc:
+            # A commit can have succeeded before its acknowledgement was lost.
+            # Independently read it before recording failure or returning.
+            saved = collection_result(attempt_id, request_hash)
+            if saved["state"] == "COMPLETE":
+                return saved
+            if saved["state"] != "STARTED":
+                return saved
+            return _save_attempt_result(attempt_id, request_hash, error_code=public_failure(exc).upper())
+    finally:
+        # ThreadPoolExecutor's context in _collect_admitted has joined all
+        # source work before this point, including exceptional exits.
+        OPERATION_ADMISSION.release()
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -122,7 +299,7 @@ def robots_check(url):
         # prohibition. Narrow this exception to documented public GET ATS
         # feeds in the reviewed allowlist, never arbitrary HTML or blocked
         # paths. 401/403/429/5xx/redirects/network failures remain fail-closed.
-        if exc.code in (404, 410) and url in {s[3] for s in APPROVED_FEEDS}:
+        if exc.code in (404, 410) and url in ({s[3] for s in APPROVED_FEEDS} | {feed_request_url(s[3]) for s in APPROVED_FEEDS}):
             print(json.dumps({"event":"robots_policy","source":url,"code":"PUBLIC_API_ROBOTS_ABSENT","http":exc.code}),flush=True)
             return
         raise PermissionError("ROBOTS_HTTP_" + str(exc.code)) from None
@@ -149,8 +326,9 @@ def get_html(url):
 def get_json(url):
     if url not in {source[3] for source in APPROVED_FEEDS}:
         raise ValueError("UNREVIEWED_FEED")
-    robots_check(url)
-    raw, ctype = _get_public(url, "application/json")
+    request_url = feed_request_url(url)
+    robots_check(request_url)  # The exact effective query must be permitted.
+    raw, ctype = _get_public(request_url, "application/json")
     if not ctype.lower().startswith("application/json"):
         raise ValueError("JSON_REQUIRED")
     return json.loads(raw)
@@ -586,6 +764,13 @@ def init_db():
         conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
         conn.execute("CREATE TABLE IF NOT EXISTS detail_queue (url TEXT PRIMARY KEY, company TEXT NOT NULL, title TEXT NOT NULL, location TEXT NOT NULL, added_utc TEXT NOT NULL, last_checked TEXT)")
         conn.execute("CREATE TABLE IF NOT EXISTS source_cooldown (url TEXT PRIMARY KEY, until_epoch REAL NOT NULL, status TEXT NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS collection_attempts (attempt_id TEXT PRIMARY KEY, request_sha256 TEXT NOT NULL, state TEXT NOT NULL, created_epoch REAL NOT NULL, completed_epoch REAL, response_json TEXT, error_code TEXT)")
+        # init_db runs before accepting HTTP requests. A process restart cannot
+        # safely resume source work whose acknowledgement was interrupted.
+        for attempt_id, request_hash in conn.execute("SELECT attempt_id,request_sha256 FROM collection_attempts WHERE state='STARTED'").fetchall():
+            failed = result_envelope(attempt_id, request_hash, "FAILED", timestamp(), error_code="PROCESS_RESTARTED")
+            conn.execute("UPDATE collection_attempts SET state='FAILED',completed_epoch=?,response_json=?,error_code='PROCESS_RESTARTED' WHERE attempt_id=?",
+                         (time.time(), bounded_result_json(failed), attempt_id))
 
 def scan_source(source, expected=None):
     company, kind, board, url = source
@@ -626,7 +811,7 @@ def safe_scan(source, expected=None):
         print(json.dumps({"event":"source_scan_timeout","source":source[3],"code":public_failure(exc)}),flush=True)
         return "TIMEOUT", []
     except Exception as exc:
-        print(json.dumps({"event":"source_scan_error","source":source[3],"error_type":type(exc).__name__}), flush=True)
+        print(json.dumps({"event":"source_scan_error","source":source[3],"error_type":type(exc).__name__,"code":public_failure(exc)}), flush=True)
         return "ERROR", []
 
 
@@ -685,6 +870,15 @@ def resumed_cursor(inventory, fallback, raw):
 
 
 def collect(max_sources, skip_sources=None, resume_after_sources=None):
+    params = collection_parameters(max_sources, skip_sources, resume_after_sources)
+    acquire_operation()
+    try:
+        return _collect_admitted(params["max_sources"], params["skip_sources"], params["resume_after_sources"])
+    finally:
+        OPERATION_ADMISSION.release()
+
+
+def _collect_admitted(max_sources, skip_sources=None, resume_after_sources=None):
     durable_skips=validated_source_skips([] if skip_sources is None else skip_sources)
     if type(max_sources) is not int or not 1 <= max_sources <= 2:
         raise ValueError("INVALID_LIMIT")
@@ -738,11 +932,80 @@ def collect(max_sources, skip_sources=None, resume_after_sources=None):
 def installed(module):
     return importlib.util.find_spec(module) is not None
 
+
+def _run_admitted_probe(kind):
+    """Admission belongs to the actual worker, never the lifetime of its HTTP reply."""
+    global MODEL_PROBE_ACTIVE, AGENT_PROBE_ACTIVE
+    try:
+        (run_model_probe_background if kind == "model" else run_agent_probe_background)()
+    finally:
+        lock = MODEL_PROBE_LOCK if kind == "model" else AGENT_PROBE_LOCK
+        with lock:
+            if kind == "model":
+                MODEL_PROBE_ACTIVE = False
+            else:
+                AGENT_PROBE_ACTIVE = False
+        OPERATION_ADMISSION.release()
+
+
+def start_probe(kind):
+    """Retain manual/cooldown rules while excluding concurrent collection/probes."""
+    global MODEL_PROBE_ACTIVE, AGENT_PROBE_ACTIVE
+    model = kind == "model"
+    if model and not ollama_ready():
+        return 409, {"ok": False, "error": "LOCAL_OLLAMA_MODEL_NOT_READY"}
+    if not model and os.getenv("ENABLE_AGENT_REACH_PUBLIC", "false").lower() != "true":
+        return 409, {"ok": False, "error": "disabled"}
+    running = {"ok": True, "scrapegraphai" if model else "agent_reach": {"status": "RUNNING", **({} if model else {"items": 0})}}
+    lock = MODEL_PROBE_LOCK if model else AGENT_PROBE_LOCK
+    with lock:
+        if MODEL_PROBE_ACTIVE if model else AGENT_PROBE_ACTIVE:
+            return 202, running
+        try:
+            acquire_operation()
+        except OperationBusy:
+            return 429, {"ok": False, "error": "OPERATION_BUSY"}
+        transferred, thread = False, None
+        try:
+            prefix = "model_probe" if model else "agent_reach"
+            with LOCK:
+                with sqlite3.connect(DB_PATH) as conn:
+                    last = conn.execute("SELECT value FROM meta WHERE key=?", (prefix + "_checked",)).fetchone()
+                    if last and time.time() - float(last[0]) < 300:
+                        return 200, get_adapter_status()
+                    conn.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (prefix + "_checked", str(time.time())))
+                    conn.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (prefix + "_result", json.dumps({"status": "RUNNING", "checked_utc": timestamp(), **({} if model else {"items": 0})})))
+            if model:
+                MODEL_PROBE_ACTIVE = True
+            else:
+                AGENT_PROBE_ACTIVE = True
+            thread = threading.Thread(target=_run_admitted_probe, args=(kind,), daemon=True,
+                                      name="scrapegraph-one-shot" if model else "agent-reach-one-shot")
+            thread.start()
+            transferred = True
+            return 202, running
+        finally:
+            # If a start acknowledgement is interrupted after the thread exists,
+            # only that thread may release admission when its work actually ends.
+            if not transferred and (thread is None or thread.ident is None):
+                try:
+                    if MODEL_PROBE_ACTIVE if model else AGENT_PROBE_ACTIVE:
+                        failed = {"status": "FAILED", "code": "PROBE_START_FAILED", "checked_utc": timestamp(), **({} if model else {"items": 0})}
+                        with attempt_database() as conn:
+                            conn.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (prefix + "_result", json.dumps(failed)))
+                finally:
+                    if model:
+                        MODEL_PROBE_ACTIVE = False
+                    else:
+                        AGENT_PROBE_ACTIVE = False
+                    OPERATION_ADMISSION.release()
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
     def json(self, status, data):
-        raw = json.dumps(data).encode("utf-8")
+        raw = (bounded_result_json(data) if isinstance(data, dict) and data.get("schema") == COLLECTION_RESULT_SCHEMA else json.dumps(data)).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
@@ -753,6 +1016,17 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
     def do_GET(self):
+        if self.path.startswith("/v1/collection-results/"):
+            expected = os.getenv("CAREEROPS_BRIDGE_TOKEN", "")
+            supplied = self.headers.get("X-CareerOps-Token", "")
+            if len(expected) < 32 or not hmac.compare_digest(expected, supplied):
+                return self.json(403, {"ok": False, "error": "unauthorized"})
+            try:
+                return self.json(200, collection_result(self.path.removeprefix("/v1/collection-results/")))
+            except ValueError:
+                return self.json(400, {"ok": False, "error": "bad_request"})
+            except Exception:
+                return self.json(503, {"ok": False, "error": "unavailable"})
         if self.path == "/v1/agent-status":
             expected = os.getenv("CAREEROPS_BRIDGE_TOKEN", "")
             supplied = self.headers.get("X-CareerOps-Token", "")
@@ -762,7 +1036,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/healthz":
             return self.json(404, {"ok": False})
         return self.json(200, {
-            "ok": True, "component": "careerops-research-bridge", "version": "1.3",
+            "ok": True, "component": "careerops-research-bridge", "version": "1.4",
             "scrapling_installed": installed("scrapling"),
             "scrapegraphai_installed": installed("scrapegraphai"),
             "agent_reach_installed": shutil.which("agent-reach") is not None,
@@ -776,51 +1050,28 @@ class Handler(BaseHTTPRequestHandler):
         supplied = self.headers.get("X-CareerOps-Token", "")
         if len(expected) < 32 or not hmac.compare_digest(expected, supplied):
             return self.json(403, {"ok": False, "error": "unauthorized"})
-        if self.path == "/v1/model-probe":
-            if not ollama_ready():
-                return self.json(409, {"ok": False, "error": "LOCAL_OLLAMA_MODEL_NOT_READY"})
-            with MODEL_PROBE_LOCK:
-                global MODEL_PROBE_ACTIVE
-                if MODEL_PROBE_ACTIVE:
-                    return self.json(202, {"ok": True, "scrapegraphai": {"status": "RUNNING"}})
-                with LOCK:
-                    with sqlite3.connect(DB_PATH) as conn:
-                        last = conn.execute("SELECT value FROM meta WHERE key='model_probe_checked'").fetchone()
-                        if last and time.time() - float(last[0]) < 300:
-                            return self.json(200, get_adapter_status())
-                        conn.execute("INSERT INTO meta(key,value) VALUES('model_probe_checked',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(time.time()),))
-                        conn.execute("INSERT INTO meta(key,value) VALUES('model_probe_result',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps({"status": "RUNNING", "checked_utc": timestamp()}),))
-                MODEL_PROBE_ACTIVE = True
-            threading.Thread(target=run_model_probe_background, daemon=True, name="scrapegraph-one-shot").start()
-            return self.json(202, {"ok": True, "scrapegraphai": {"status": "RUNNING"}})
-        if self.path == "/v1/agent-probe":
-            if os.getenv("ENABLE_AGENT_REACH_PUBLIC", "false").lower() != "true":
-                return self.json(409, {"ok": False, "error": "disabled"})
-            with AGENT_PROBE_LOCK:
-                global AGENT_PROBE_ACTIVE
-                if AGENT_PROBE_ACTIVE:
-                    return self.json(202, {"ok": True, "agent_reach": {"status": "RUNNING", "items": 0}})
-                with LOCK:
-                    with sqlite3.connect(DB_PATH) as conn:
-                        prev = conn.execute("SELECT value FROM meta WHERE key='agent_reach_checked'").fetchone()
-                        if prev and time.time() - float(prev[0]) < 300:
-                            return self.json(200, get_adapter_status())
-                        conn.execute("INSERT INTO meta(key,value) VALUES('agent_reach_checked',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(time.time()),))
-                        conn.execute("INSERT INTO meta(key,value) VALUES('agent_reach_result',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps({"status": "RUNNING", "checked_utc": timestamp(), "items": 0}),))
-                AGENT_PROBE_ACTIVE = True
-            threading.Thread(target=run_agent_probe_background, daemon=True, name="agent-reach-one-shot").start()
-            return self.json(202, {"ok": True, "agent_reach": {"status": "RUNNING", "items": 0}})
+        if self.path in ("/v1/model-probe", "/v1/agent-probe"):
+            try:
+                return self.json(*start_probe("model" if self.path == "/v1/model-probe" else "agent"))
+            except Exception:
+                return self.json(503, {"ok": False, "error": "unavailable"})
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length < 0 or length > 8192:
                 return self.json(413, {"ok": False, "error": "too_large"})
             request = json.loads(self.rfile.read(length) or b"{}")
-            if not isinstance(request, dict) or set(request) - {"max_sources","skip_sources","resume_after_sources"}:
+            if not isinstance(request, dict) or set(request) - {"max_sources","skip_sources","resume_after_sources","attempt_id"}:
                 raise ValueError("invalid request")
             limit = request.get("max_sources", 2)
             if type(limit) is not int or limit < 1 or limit > 2:
                 raise ValueError("invalid max_sources")
+            if "attempt_id" in request:
+                return self.json(200, collect_attempt(request["attempt_id"], limit, request.get("skip_sources", []), request.get("resume_after_sources")))
             return self.json(200, collect(limit, request.get("skip_sources", []), request.get("resume_after_sources")))
+        except AttemptConflict:
+            return self.json(409, {"ok": False, "error": "ATTEMPT_PARAMETERS_CHANGED"})
+        except (OperationBusy, AttemptCapacity) as exc:
+            return self.json(429, {"ok": False, "error": str(exc)})
         except (ValueError, TypeError, json.JSONDecodeError):
             return self.json(400, {"ok": False, "error": "bad_request"})
         except Exception:
