@@ -147,7 +147,7 @@ def validate_envelope(value, attempt_id, expected_hash=None):
             or type(cursor["sources"]) is not int or not 1 <= cursor["sources"] <= 10000
             or type(cursor["cursor"]) is not int or not 0 <= cursor["cursor"] < cursor["sources"]):
         raise InvalidEnvelope("INVALID_COLLECTION_RESULT")
-    scans = {}
+    scans, new_counts = {}, {}
     for scan in result["scans"]:
         if (not isinstance(scan, dict) or set(scan) != {"source", "status", "new"}
                 or not _public_url(scan["source"], 300) or scan["source"] in scans
@@ -155,7 +155,8 @@ def validate_envelope(value, attempt_id, expected_hash=None):
                 or type(scan["new"]) is not int or not 0 <= scan["new"] <= 3):
             raise InvalidEnvelope("INVALID_COLLECTION_RESULT")
         scans[scan["source"]] = scan["status"]
-    seen = set()
+        new_counts[scan["source"]] = scan["new"]
+    seen, item_counts = set(), {}
     for item in result["items"]:
         if (not isinstance(item, dict) or set(item) != ITEM_KEYS or item["status"] != "HOLD"
                 or not _public_url(item["url"]) or item["url"] in seen
@@ -166,6 +167,14 @@ def validate_envelope(value, attempt_id, expected_hash=None):
         if (_utc(item["checked_utc"]) - completed).total_seconds() > 5:
             raise InvalidEnvelope("INVALID_COLLECTION_RESULT")
         seen.add(item["url"])
+        source = item["source_url"]
+        item_counts[source] = item_counts.get(source, 0) + 1
+    # The collector increments `new` only for jobs emitted in this receipt,
+    # after deduplication and the three-item cap. Existing jobs may be emitted
+    # with new=0, so require an upper bound, not equality. Counts from another
+    # source cannot support this source, and failed scans cannot claim new jobs.
+    if any(count > item_counts.get(source, 0) for source, count in new_counts.items()):
+        raise InvalidEnvelope("INVALID_COLLECTION_RESULT")
     return value
 
 

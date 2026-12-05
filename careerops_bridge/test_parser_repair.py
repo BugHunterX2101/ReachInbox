@@ -9,6 +9,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 import bridge_adapters as adapters
+import durable_store
 import server
 
 FEED = next(feed for feed in adapters.APPROVED_FEEDS if feed[1] == "GREENHOUSE")
@@ -59,6 +60,59 @@ class FullFeedParserTests(unittest.TestCase):
         self.assertFalse(adapters.eligible_hint("LLM Engineer Internship 2027", "Toronto, Canada", desc))
         self.assertTrue(adapters.eligible_hint("Next.js Developer Intern", "Remote, India", "Current students welcome; internship"))
         self.assertFalse(adapters.eligible_hint("Next.js Marketing Intern", "Remote, India", "Current students welcome; internship"))
+
+
+class FullHtmlEvidenceTests(unittest.TestCase):
+    def parse(self, description, title="Graduate Software Engineer", location="London, United Kingdom"):
+        url = f"https://job-boards.greenhouse.io/{FEED[2]}/jobs/12345"
+        record = {"@type": "JobPosting", "title": title, "url": url,
+                  "jobLocation": {"@type": "Place", "address": {"addressLocality": location}},
+                  "description": description}
+        html = '<script type="application/ld+json">' + json.dumps(record) + '</script>'
+        self.assertLess(len(html.encode("utf-8")), server.LIMIT_BYTES)
+        jobs = server.parse_jobposting(html, url, FEED[0])
+        self.assertEqual(len(jobs), 1)
+        return jobs[0]
+
+    def test_late_2027_cohort_survives_the_full_bounded_jsonld_description(self):
+        # More than the old 1,000-character presentation cap and the unrelated
+        # 16,000-character excerpt cap. Classification needs the delivered text.
+        description = "Responsibilities and company background. " * 600 + "Graduate intake starts September 2027."
+        job = self.parse(description)
+        self.assertEqual(job["description"], description)
+        self.assertTrue(job["description"].endswith("Graduate intake starts September 2027."))
+        self.assertTrue(server.eligible_hint(job))
+
+    def test_late_restrictions_remain_evidence_and_never_become_verified_eligibility(self):
+        restriction = "Applicants must already have the right to work. Visa sponsorship is not available. Three years of professional experience required."
+        description = "Graduate intake starts September 2027. " + "Role responsibilities and team context. " * 600 + restriction
+        job = self.parse(description)
+        self.assertTrue(job["description"].endswith(restriction))
+        self.assertEqual(job["description"], description)
+        # This adapter emits research hints. The complete role still requires
+        # independent work-rights/experience verification by the existing worker.
+        source = (FEED[0], "HTML", "", job["url"])
+        with tempfile.TemporaryDirectory() as folder, patch.object(server, "DB_PATH", Path(folder) / "test.sqlite"), \
+                patch.object(server, "SOURCE_INVENTORY", (source,)), patch.object(server, "safe_scan", return_value=("OK", [job])):
+            server.init_db()
+            result = server.collect(1)
+        self.assertEqual(len(result["items"]), 1)
+        item = result["items"][0]
+        self.assertEqual(set(item), durable_store.ITEM_KEYS)
+        self.assertEqual(item["status"], "HOLD")
+        self.assertNotIn("description", item)
+        self.assertIn("Independent current role", item["blocker"])
+        self.assertLessEqual(len(result["items"]), 3)
+
+    def test_late_cohort_does_not_override_existing_title_or_location_exclusions(self):
+        description = "Role responsibilities. " * 600 + "Graduate intake starts September 2027."
+        for title, location in [("Senior Software Engineer", "London, United Kingdom"),
+                                ("Graduate Software Engineer", "New York, United States"),
+                                ("Software Engineer Intern", "Toronto, Canada")]:
+            with self.subTest(title=title, location=location):
+                job = self.parse(description, title, location)
+                self.assertEqual(job["description"], description)
+                self.assertFalse(server.eligible_hint(job))
 
 
 class ExactRequestTests(unittest.TestCase):

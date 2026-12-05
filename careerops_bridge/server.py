@@ -397,7 +397,11 @@ def parse_jobposting(html, source_url, company):
             out.append({"url": url, "company": company, "title": title,
                         "location": safe_text(", ".join(pieces), 200),
                         "source_url": source_url, "extraction": "scrapling:jsonld",
-                        "description": safe_text(item.get("description"), 1000)})
+                        # Retain the delivered source evidence for classification.
+                        # get_html already enforces LIMIT_BYTES on the whole body;
+                        # an excerpt can hide late cohort or restriction evidence.
+                        # Descriptions remain internal and are omitted from receipts.
+                        "description": safe_text(item.get("description"), LIMIT_BYTES)})
     return out
 
 def scrapegraph_fallback(html, source_url, company):

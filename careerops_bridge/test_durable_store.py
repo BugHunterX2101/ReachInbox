@@ -184,6 +184,81 @@ class TransportTests(unittest.TestCase):
         with self.assertRaises(ds.InvalidEnvelope):
             ds.validate_envelope({**started, "completed_utc": stamp()}, attempt)
 
+    def test_new_counts_require_emitted_items_from_the_same_successful_scan(self):
+        attempt = identifier()
+        good = terminal(attempt)
+        second_source = "https://example.test/second-fixture-jobs"
+        cases = []
+
+        missing = copy.deepcopy(good)
+        missing["result"]["items"] = []
+        cases.append(("positive count without items", missing))
+
+        inflated = copy.deepcopy(good)
+        inflated["result"]["scans"][0]["new"] = 3
+        cases.append(("count exceeds emitted items", inflated))
+
+        for status in ("BLOCKED", "TIMEOUT", "ERROR"):
+            failed = copy.deepcopy(missing)
+            failed["result"]["scans"][0]["status"] = status
+            cases.append(("failed source claims new items: " + status, failed))
+
+        borrowed = copy.deepcopy(good)
+        borrowed["result"]["scans"][0]["new"] = 0
+        borrowed["result"]["scans"].append({"source": second_source, "status": "OK", "new": 1})
+        cases.append(("one source borrows another source's item", borrowed))
+
+        duplicated = copy.deepcopy(good)
+        duplicated["result"]["scans"].append(copy.deepcopy(duplicated["result"]["scans"][0]))
+        cases.append(("duplicate successful scan", duplicated))
+
+        for label, value in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(ds.InvalidEnvelope):
+                    ds.validate_envelope(value, attempt, HASH)
+                client = self.make(value, attempt)
+                with self.assertRaisesRegex(ds.DurableStoreError, "DURABLE_RESPONSE_INVALID"):
+                    client.read(attempt, HASH)
+                self.assertEqual(client._opener.open.call_count, 1)
+
+    def test_new_count_bounds_preserve_empty_existing_partial_and_capped_receipts(self):
+        attempt = identifier()
+        good = terminal(attempt)
+        second_source = "https://example.test/second-fixture-jobs"
+        cases = [("new item", good)]
+
+        existing = copy.deepcopy(good)
+        existing["result"]["scans"][0]["new"] = 0
+        cases.append(("existing item", existing))
+
+        empty = copy.deepcopy(existing)
+        empty["result"]["items"] = []
+        cases.append(("successful empty scan", empty))
+
+        for status in ("BLOCKED", "TIMEOUT", "ERROR"):
+            partial = copy.deepcopy(good)
+            partial["result"]["scans"].append({"source": second_source, "status": status, "new": 0})
+            cases.append(("successful source alongside " + status, partial))
+
+        capped = copy.deepcopy(good)
+        second_item = copy.deepcopy(capped["result"]["items"][0])
+        second_item.update(url="https://example.test/jobs/second", source_url=second_source)
+        third_item = {**second_item, "url": "https://example.test/jobs/third"}
+        capped["result"]["items"].extend([second_item, third_item])
+        capped["result"]["scans"].append({"source": second_source, "status": "OK", "new": 2})
+        cases.append(("three-item cap across two sources", capped))
+
+        mixed = copy.deepcopy(capped)
+        mixed["result"]["scans"][1]["new"] = 1
+        cases.append(("new and existing items from one source", mixed))
+
+        for label, value in cases:
+            with self.subTest(case=label):
+                self.assertEqual(ds.validate_envelope(value, attempt, HASH), value)
+                client = self.make(value, attempt)
+                self.assertEqual(client.read(attempt, HASH), value)
+                self.assertEqual(client._opener.open.call_count, 1)
+
     def test_utf8_size_is_measured_as_bytes_and_finalization_requires_exact_saved_envelope(self):
         attempt = identifier()
         invalid = {**terminal(attempt), "overflow": "é" * 32768}
@@ -619,7 +694,8 @@ class ProcessDurabilityTests(unittest.TestCase):
         changed_cursor["result"]["state"]["cursor"] = 8
         for wrong_execution, changed in [(identifier(), value), (execution, failed), (execution, changed_time), (execution, changed_cursor)]:
             if changed is changed_time:
-                changed["result"] = {**changed["result"], "items": []}
+                changed["result"] = {**changed["result"], "items": [],
+                                     "scans": [{**scan, "new": 0} for scan in changed["result"]["scans"]]}
             with self.assertRaises(ds.DurableStoreError) as caught:
                 client.finalize(attempt, wrong_execution, changed)
             self.assertEqual(caught.exception.status, 409)
